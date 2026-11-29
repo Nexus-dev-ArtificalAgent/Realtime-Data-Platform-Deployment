@@ -32,6 +32,29 @@ def load_schema(schema_name: str) -> Dict[str, Any]:
     return _SCHEMA_CACHE[schema_name]
 
 
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_strict_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _validate_utc_timestamp(event: Dict[str, Any]) -> None:
+    raw_time = event.get("event_time")
+    if not isinstance(raw_time, str) or not raw_time.strip():
+        raise ValidationError("Invalid event_time: must be a non-empty ISO-8601 string")
+
+    normalized = raw_time.replace("Z", "+00:00") if raw_time.endswith("Z") else raw_time
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise ValidationError(f"Invalid event_time ISO-8601 format: {raw_time}") from exc
+
+    if parsed.tzinfo is None or parsed.utcoffset().total_seconds() != 0:
+        raise ValidationError(f"Invalid event_time: must be UTC timezone, got {raw_time}")
+
+
 def validate_order_created(event: Dict[str, Any]) -> None:
     """Validates an OrderCreated event against both JSON Schema and business invariants.
 
@@ -40,15 +63,59 @@ def validate_order_created(event: Dict[str, Any]) -> None:
     2. total_amount must exactly equal sum(item['quantity'] * item['unit_price']).
     3. event_time must be a valid ISO-8601 UTC timestamp.
     """
-    # TODO: Học viên hoàn thiện 2 tầng validation:
-    # 1. Dùng jsonschema.validate() với schema 'order_created.schema.json'
-    # 2. Kiểm tra Business Invariant: total_amount == sum(quantity * unit_price)
-    # 3. Kiểm tra không chấp nhận kiểu boolean trong các trường số
-    # 4. Kiểm tra timestamp UTC
-    raise NotImplementedError("Học viên cần triển khai hàm validate_order_created")
+    if not isinstance(event, dict):
+        raise ValidationError("Event must be a dictionary")
+
+    if "event_version" in event and not _is_strict_int(event["event_version"]):
+        raise ValidationError("Boolean or non-int value not allowed for event_version")
+
+    if "total_amount" in event and not _is_strict_number(event["total_amount"]):
+        raise ValidationError("Boolean or non-numeric value not allowed for total_amount")
+
+    items = event.get("items")
+    if isinstance(items, list):
+        for idx, item in enumerate(items):
+            if isinstance(item, dict):
+                if "quantity" in item and not _is_strict_int(item["quantity"]):
+                    raise ValidationError(
+                        f"Boolean or non-int value not allowed for items[{idx}].quantity"
+                    )
+                if "unit_price" in item and not _is_strict_number(item["unit_price"]):
+                    raise ValidationError(
+                        f"Boolean or non-numeric value not allowed for items[{idx}].unit_price"
+                    )
+
+    schema = load_schema("order_created.schema.json")
+    try:
+        jsonschema.validate(instance=event, schema=schema)
+    except jsonschema.ValidationError as exc:
+        raise ValidationError(f"Schema validation failed: {exc.message}") from exc
+
+    _validate_utc_timestamp(event)
+
+    expected_total = sum(
+        item["quantity"] * item["unit_price"] for item in event["items"]
+    )
+    if event["total_amount"] != expected_total:
+        raise ValidationError(
+            f"Business invariant failed: total_amount ({event['total_amount']}) "
+            f"!= calculated total ({expected_total})",
+            error_type="INVARIANT_VIOLATION",
+        )
 
 
 def validate_product_viewed(event: Dict[str, Any]) -> None:
     """Validates a ProductViewed event against JSON Schema and UTC timestamp rule."""
-    # TODO: Học viên hoàn thiện validation cho ProductViewed event
-    raise NotImplementedError("Học viên cần triển khai hàm validate_product_viewed")
+    if not isinstance(event, dict):
+        raise ValidationError("Event must be a dictionary")
+
+    if "event_version" in event and not _is_strict_int(event["event_version"]):
+        raise ValidationError("Boolean or non-int value not allowed for event_version")
+
+    schema = load_schema("product_viewed.schema.json")
+    try:
+        jsonschema.validate(instance=event, schema=schema)
+    except jsonschema.ValidationError as exc:
+        raise ValidationError(f"Schema validation failed: {exc.message}") from exc
+
+    _validate_utc_timestamp(event)
