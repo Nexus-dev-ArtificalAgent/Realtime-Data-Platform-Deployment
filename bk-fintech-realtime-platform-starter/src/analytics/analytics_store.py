@@ -1,3 +1,4 @@
+from contextlib import closing
 from datetime import datetime, timezone
 import json
 import logging
@@ -79,14 +80,15 @@ class AnalyticsStore:
         self.init_db()
 
     def get_connection(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+        # isolation_level=None giúp tự kiểm soát tường minh BEGIN IMMEDIATE / COMMIT / ROLLBACK
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000;")
         return conn
 
     def init_db(self) -> None:
-        with self.get_connection() as conn:
+        with closing(self.get_connection()) as conn:
             conn.executescript(SCHEMA_SQL)
-            conn.commit()
 
     def record_rejected(
         self,
@@ -103,9 +105,17 @@ class AnalyticsStore:
             topic, kafka_partition, kafka_offset, kafka_key, reason, raw_payload_base64, rejected_at_utc
         ) VALUES (?, ?, ?, ?, ?, ?, ?);
         """
-        with self.get_connection() as conn:
-            conn.execute(sql, (topic, partition, offset, key, reason, raw_payload_b64, now_utc))
-            conn.commit()
+        with closing(self.get_connection()) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                conn.execute(sql, (topic, partition, offset, key, reason, raw_payload_b64, now_utc))
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise
         return True
 
     def process_event_transactional(
@@ -122,16 +132,94 @@ class AnalyticsStore:
             True if event was newly applied.
             False if event was a duplicate (metrics unchanged).
         """
-        # TODO: Học viên hoàn thiện logic giao dịch SQLite:
-        # 1. Bắt đầu transaction (BEGIN IMMEDIATE)
-        # 2. Deduplication: Kiểm tra xem event_id đã tồn tại trong processed_events chưa
-        # 3. Ghi vào processed_events
-        # 4. Ghi nhận customer_id vào customer_minute_activity
-        # 5. UPSERT chỉ số vào minute_metrics (ON CONFLICT(window_start_utc) DO UPDATE)
-        # 6. Commit transaction
-        raise NotImplementedError("Học viên cần triển khai hàm process_event_transactional")
+        event_id = str(event["event_id"])
+        event_type = str(event["event_type"])
+        event_time_utc = str(event["event_time"])
+        customer_id = str(event["customer_id"])
+        now_utc = datetime.now(timezone.utc).isoformat()
+        payload_json = json.dumps(event, ensure_ascii=False)
+
+        order_inc = 1 if event_type == "OrderCreated" else 0
+        order_value_inc = int(event.get("total_amount", 0)) if event_type == "OrderCreated" else 0
+        view_inc = 1 if event_type == "ProductViewed" else 0
+
+        with closing(self.get_connection()) as conn:
+            try:
+                # 1. Bắt đầu transaction (BEGIN IMMEDIATE)
+                conn.execute("BEGIN IMMEDIATE;")
+
+                # 2. Deduplication: Kiểm tra xem event_id đã tồn tại trong processed_events chưa
+                existing = conn.execute(
+                    "SELECT 1 FROM processed_events WHERE event_id = ?;",
+                    (event_id,),
+                ).fetchone()
+                if existing is not None:
+                    conn.execute("COMMIT;")
+                    return False
+
+                # 3. Ghi vào processed_events
+                conn.execute(
+                    """
+                    INSERT INTO processed_events (
+                        event_id, event_type, event_time_utc, window_start_utc,
+                        customer_id, topic, kafka_partition, kafka_offset,
+                        payload_json, created_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        event_id,
+                        event_type,
+                        event_time_utc,
+                        window_utc,
+                        customer_id,
+                        topic,
+                        partition,
+                        offset,
+                        payload_json,
+                        now_utc,
+                    ),
+                )
+
+                # 4. Ghi nhận customer_id vào customer_minute_activity
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO customer_minute_activity (
+                        window_start_utc, customer_id, first_seen_utc
+                    ) VALUES (?, ?, ?);
+                    """,
+                    (window_utc, customer_id, now_utc),
+                )
+
+                # 5. UPSERT chỉ số vào minute_metrics (ON CONFLICT(window_start_utc) DO UPDATE)
+                conn.execute(
+                    """
+                    INSERT INTO minute_metrics (
+                        window_start_utc,
+                        order_count,
+                        created_order_value_vnd,
+                        product_view_count,
+                        updated_at_utc
+                    ) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(window_start_utc) DO UPDATE SET
+                        order_count = minute_metrics.order_count + excluded.order_count,
+                        created_order_value_vnd = minute_metrics.created_order_value_vnd + excluded.created_order_value_vnd,
+                        product_view_count = minute_metrics.product_view_count + excluded.product_view_count,
+                        updated_at_utc = excluded.updated_at_utc;
+                    """,
+                    (window_utc, order_inc, order_value_inc, view_inc, now_utc),
+                )
+
+                # 6. Commit transaction
+                conn.execute("COMMIT;")
+                return True
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise
 
     def get_dashboard_metrics(self) -> List[Dict[str, Any]]:
-        with self.get_connection() as conn:
+        with closing(self.get_connection()) as conn:
             cursor = conn.execute("SELECT * FROM dashboard_minute ORDER BY window_start_utc ASC;")
             return [dict(row) for row in cursor.fetchall()]
