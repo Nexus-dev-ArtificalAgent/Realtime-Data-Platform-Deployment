@@ -1,9 +1,7 @@
-import argparse
 from datetime import datetime, timezone
-import json
-import logging
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import pandas as pd
 import streamlit as st
@@ -13,6 +11,7 @@ st.set_page_config(
     page_icon="📈",
     layout="wide",
 )
+
 
 def get_db_path() -> str:
     # 1. Environment variable (Container preference)
@@ -38,31 +37,35 @@ def load_data(db_file: str) -> pd.DataFrame:
     if not path.exists():
         return pd.DataFrame()
 
-    # Note on SQLite WAL in Docker: read-only URI works when -shm and -wal are accessible
-    uri = f"file:{path.as_posix()}?mode=ro"
-    try:
-        import sqlite3
-        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
-        query = "SELECT * FROM dashboard_minute ORDER BY window_start_utc DESC LIMIT 60;"
-        df = pd.read_sql_query(query, conn)
-        conn.close()
-        return df
-    except Exception as err:
-        # Fallback to direct connect if mode=ro uri faces WAL lock issues on shared volumes
+    query = "SELECT * FROM dashboard_minute ORDER BY window_start_utc DESC LIMIT 60;"
+    uris = (
+        f"file:{path.as_posix()}?mode=ro",
+        f"file:{path.as_posix()}?mode=ro&immutable=1",
+    )
+
+    last_err: Exception | None = None
+    for uri in uris:
+        conn = None
         try:
-            import sqlite3
-            conn = sqlite3.connect(str(path), timeout=5.0)
-            query = "SELECT * FROM dashboard_minute ORDER BY window_start_utc DESC LIMIT 60;"
-            df = pd.read_sql_query(query, conn)
-            conn.close()
-            return df
-        except Exception as inner_err:
-            st.error(f"Error querying database: {inner_err}")
-            return pd.DataFrame()
+            conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+            return pd.read_sql_query(query, conn)
+        except Exception as err:
+            last_err = err
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    if last_err is not None:
+        st.error(f"Error querying database: {last_err}")
+    return pd.DataFrame()
 
 
 st.title("🛒 E-Commerce Streaming Analytics Dashboard")
 st.caption(f"Realtime data source: `{DB_PATH}` · Refreshing automatically")
+
 
 def _render_content():
     df = load_data(DB_PATH)
