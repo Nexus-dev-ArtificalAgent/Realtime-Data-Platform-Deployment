@@ -2,16 +2,48 @@ import argparse
 from datetime import datetime, timezone
 import logging
 import os
-from typing import Any, Dict, List
+import re
+from typing import Any, Dict, List, Tuple
 import boto3
 from botocore.client import Config
 import clickhouse_connect
 
 from src.common.serialization import deserialize_event
-from src.common.validation import validate_order_created, validate_product_viewed
+from src.common.validation import (
+    ValidationError,
+    validate_order_created,
+    validate_product_viewed,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("warehouse_loader")
+
+_S3_KEY_PATTERN = re.compile(
+    r"topic=(?P<topic>[^/]+)/(?:dt=[^/]+/)?partition=(?P<partition>\d+)/offset=(?P<offset>\d+)\.json$"
+)
+
+
+def _parse_utc_datetime(raw_time: str) -> datetime:
+    normalized = raw_time.strip().replace("Z", "+00:00")
+    dt = datetime.fromisoformat(normalized)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _extract_kafka_metadata(s3_key: str, obj_metadata: Dict[str, str]) -> Tuple[str, int, int]:
+    match = _S3_KEY_PATTERN.search(s3_key)
+    if match:
+        return (
+            match.group("topic"),
+            int(match.group("partition")),
+            int(match.group("offset")),
+        )
+
+    topic = obj_metadata.get("kafka_topic") or obj_metadata.get("topic") or "unknown"
+    partition = int(obj_metadata.get("kafka_partition") or obj_metadata.get("partition") or 0)
+    offset = int(obj_metadata.get("kafka_offset") or obj_metadata.get("offset") or 0)
+    return topic, partition, offset
 
 
 class WarehouseLoader:
@@ -50,13 +82,117 @@ class WarehouseLoader:
         )
 
     def load_from_prefix(self, prefix: str = "raw/") -> Dict[str, int]:
-        # TODO: Học viên hoàn thiện logic đọc S3 và nạp vào ClickHouse:
-        # Lỗi đọc S3/ClickHouse phải làm job thất bại để chạy lại; chỉ bỏ qua event sai schema.
-        # 1. Liệt kê các object S3 theo prefix
-        # 2. Đọc payload bytes và metadata nguồn (Kafka topic, partition, offset)
-        # 3. Validate dữ liệu theo từng event_type (OrderCreated / ProductViewed)
-        # 4. Insert batch vào ClickHouse bảng analytics.orders hoặc analytics.product_views
-        raise NotImplementedError("Học viên cần triển khai hàm load_from_prefix")
+        stats = {
+            "scanned": 0,
+            "orders_loaded": 0,
+            "product_views_loaded": 0,
+            "skipped": 0,
+        }
+        order_rows: List[List[Any]] = []
+        view_rows: List[List[Any]] = []
+
+        paginator = self.s3_client.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=self.bucket_name, Prefix=prefix):
+            for obj in page.get("Contents", []):
+                key = obj["Key"]
+                if not key.endswith(".json"):
+                    continue
+
+                stats["scanned"] += 1
+
+                # Lỗi đọc S3 (ClientError / BotoCoreError) sẽ văng thẳng ra ngoài để job fail
+                response = self.s3_client.get_object(Bucket=self.bucket_name, Key=key)
+                raw_bytes = response["Body"].read()
+                obj_metadata = response.get("Metadata", {})
+
+                try:
+                    event = deserialize_event(raw_bytes)
+                    event_type = event.get("event_type")
+                    kafka_topic, kafka_partition, kafka_offset = _extract_kafka_metadata(
+                        key, obj_metadata
+                    )
+
+                    if event_type == "OrderCreated":
+                        validate_order_created(event)
+                        order_rows.append(
+                            [
+                                event["event_id"],
+                                _parse_utc_datetime(event["event_time"]),
+                                event["order_id"],
+                                event["customer_id"],
+                                int(event["total_amount"]),
+                                event["currency"],
+                                kafka_topic,
+                                kafka_partition,
+                                kafka_offset,
+                            ]
+                        )
+                    elif event_type == "ProductViewed":
+                        validate_product_viewed(event)
+                        view_rows.append(
+                            [
+                                event["event_id"],
+                                _parse_utc_datetime(event["event_time"]),
+                                event["customer_id"],
+                                event["product_id"],
+                                event["session_id"],
+                                event["device_type"],
+                                kafka_topic,
+                                kafka_partition,
+                                kafka_offset,
+                            ]
+                        )
+                    else:
+                        raise ValidationError(f"Unsupported or missing event_type: {event_type}")
+
+                except (ValueError, TypeError, ValidationError, KeyError) as exc:
+                    stats["skipped"] += 1
+                    logger.warning("Skipping invalid event at %s: %s", key, exc)
+
+        if order_rows:
+            self.ch_client.insert(
+                table="analytics.orders",
+                data=order_rows,
+                column_names=[
+                    "event_id",
+                    "event_time",
+                    "order_id",
+                    "customer_id",
+                    "total_amount",
+                    "currency",
+                    "kafka_topic",
+                    "kafka_partition",
+                    "kafka_offset",
+                ],
+            )
+            stats["orders_loaded"] = len(order_rows)
+
+        if view_rows:
+            self.ch_client.insert(
+                table="analytics.product_views",
+                data=view_rows,
+                column_names=[
+                    "event_id",
+                    "event_time",
+                    "customer_id",
+                    "product_id",
+                    "session_id",
+                    "device_type",
+                    "kafka_topic",
+                    "kafka_partition",
+                    "kafka_offset",
+                ],
+            )
+            stats["product_views_loaded"] = len(view_rows)
+
+        logger.info(
+            "Warehouse load completed: scanned=%d, orders=%d, product_views=%d, skipped=%d",
+            stats["scanned"],
+            stats["orders_loaded"],
+            stats["product_views_loaded"],
+            stats["skipped"],
+        )
+        return stats
 
 
 def main():
